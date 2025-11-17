@@ -1,9 +1,6 @@
-from fastapi import FastAPI, UploadFile, File
-from pydantic import BaseModel
-import uvicorn
+from fastapi import FastAPI
 import pandas as pd
 import numpy as np
-import joblib
 
 # sklearn
 from sklearn.preprocessing import StandardScaler
@@ -17,107 +14,125 @@ from sklearn.svm import SVC
 
 app = FastAPI()
 
-# ================================
-# CARREGA O DATASET
-# ================================
-df = pd.read_csv("laranjas_full.csv")  # Coloque seu CSV no repositório
 
-TARGET = "ripeness"
+# ============================================================
+# CARREGAR CSV
+# ============================================================
+df = pd.read_csv("laranjas_full.csv")
 
-# Remover nulos
-df = df.dropna().copy()
+# Duas possíveis colunas alvo
+TARGET_MATURITY = "ripeness"
+TARGET_QUALITY = "quality"   # <-- AJUSTE caso o nome seja diferente
 
-# Codificar target
-le = LabelEncoder()
-df[TARGET] = le.fit_transform(df[TARGET].astype(str))
-target_classes = list(le.classes_)
 
-# Separar X e y
-X = df.drop(columns=[TARGET])
-y = df[TARGET]
+# ============================================================
+# FUNÇÃO AUXILIAR: TREINA E AVALIA MODELO USANDO UMA COLUNA-ALVO
+# ============================================================
+def treinar_e_avaliar(target_column):
 
-num_cols = X.select_dtypes(include=[np.number]).columns.tolist()
-cat_cols = X.select_dtypes(exclude=[np.number]).columns.tolist()
+    # Garantir que a coluna existe
+    if target_column not in df.columns:
+        return {"erro": f"A coluna '{target_column}' não foi encontrada no CSV."}
 
-ct = ColumnTransformer(
-    transformers=[
-        ("num", StandardScaler(), num_cols),
-        ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols),
-    ],
-    remainder="drop"
-)
+    dados = df.dropna(subset=[target_column]).copy()
 
-X_proc = ct.fit_transform(X)
+    # Codificar target
+    le = LabelEncoder()
+    dados[target_column] = le.fit_transform(dados[target_column].astype(str))
+    classes = list(le.classes_)
 
-X_train, X_test, y_train, y_test = train_test_split(
-    X_proc, y, test_size=0.2, random_state=42, stratify=y
-)
+    # Separar features e target
+    X = dados.drop(columns=[target_column])
+    y = dados[target_column]
 
-# ================================
-# TREINAR OS MODELOS
-# ================================
-nb = GaussianNB()
-nb.fit(X_train.toarray() if hasattr(X_train, "toarray") else X_train, y_train)
+    # Identificar colunas
+    num_cols = X.select_dtypes(include=[np.number]).columns.tolist()
+    cat_cols = X.select_dtypes(exclude=[np.number]).columns.tolist()
 
-knn = KNeighborsClassifier(n_neighbors=3, metric='euclidean')
-knn.fit(X_train, y_train)
+    # Pré-processador
+    ct = ColumnTransformer(
+        transformers=[
+            ("num", StandardScaler(), num_cols),
+            ("cat", OneHotEncoder(handle_unknown="ignore"), cat_cols)
+        ]
+    )
 
-svm = SVC(kernel='linear', probability=True)
-svm.fit(X_train, y_train)
+    X_proc = ct.fit_transform(X)
 
-# ================================
-# FUNÇÃO DE AVALIAÇÃO
-# ================================
-def avaliar_modelo(model, X_test, y_test):
-    preds = model.predict(X_test)
-    acc = accuracy_score(y_test, preds)
-    cm = confusion_matrix(y_test, preds).tolist()
-    report = classification_report(y_test, preds, output_dict=True)
-    return acc, cm, report, preds
+    # Split
+    X_train, X_test, y_train, y_test = train_test_split(
+        X_proc, y, test_size=0.2, random_state=42, stratify=y
+    )
 
-# ================================
-# ROTA DA API
-# ================================
+    # Modelos
+    nb = GaussianNB()
+    nb.fit(X_train.toarray() if hasattr(X_train, "toarray") else X_train, y_train)
+
+    knn = KNeighborsClassifier(n_neighbors=3, metric='euclidean')
+    knn.fit(X_train, y_train)
+
+    svm = SVC(kernel="linear", probability=True)
+    svm.fit(X_train, y_train)
+
+    # Função interna de avaliação
+    def avaliar(modelo):
+        previsoes = modelo.predict(X_test)
+        acuracia = accuracy_score(y_test, previsoes)
+        matriz = confusion_matrix(y_test, previsoes).tolist()
+        relatorio = classification_report(y_test, previsoes, output_dict=True)
+        return acuracia, matriz, relatorio
+
+    return {
+        "coluna_alvo": target_column,
+        "classes": classes,
+        "NaiveBayes": {
+            "acuracia": avaliar(nb)[0],
+            "matriz_confusao": avaliar(nb)[1],
+            "relatorio": avaliar(nb)[2],
+        },
+        "KNN": {
+            "acuracia": avaliar(knn)[0],
+            "matriz_confusao": avaliar(knn)[1],
+            "relatorio": avaliar(knn)[2],
+        },
+        "SVM": {
+            "acuracia": avaliar(svm)[0],
+            "matriz_confusao": avaliar(svm)[1],
+            "relatorio": avaliar(svm)[2],
+        },
+    }
+
+
+# ============================================================
+# ROTA PRINCIPAL
+# ============================================================
 @app.get("/")
 def root():
     return {
         "status": "online",
-        "modelos": ["Naive Bayes", "KNN(3)", "SVM(kernel linear)"],
-        "classes-alvo": target_classes
+        "rotas_disponíveis": [
+            "/classificar?tipo=maturity",
+            "/classificar?tipo=quality"
+        ],
+        "colunas_do_csv": df.columns.tolist()
     }
 
-@app.get("/avaliar")
-def avaliar():
 
-    resultados = {}
+# ============================================================
+# ROTA PRINCIPAL DE CLASSIFICAÇÃO
+# ============================================================
+@app.get("/classificar")
+def classificar(tipo: str):
 
-    # NB
-    acc, cm, report, _ = avaliar_modelo(nb, X_test, y_test)
-    resultados["NaiveBayes"] = {
-        "acuracia": acc,
-        "matriz_confusao": cm,
-        "relatorio": report
+    tipo = tipo.lower().strip()
+
+    if tipo == "maturity":
+        return treinar_e_avaliar(TARGET_MATURITY)
+
+    elif tipo == "quality":
+        return treinar_e_avaliar(TARGET_QUALITY)
+
+    return {
+        "erro": "Parâmetro inválido. Use tipo=maturity ou tipo=quality."
     }
 
-    # KNN
-    acc, cm, report, _ = avaliar_modelo(knn, X_test, y_test)
-    resultados["KNN"] = {
-        "acuracia": acc,
-        "matriz_confusao": cm,
-        "relatorio": report
-    }
-
-    # SVM
-    acc, cm, report, _ = avaliar_modelo(svm, X_test, y_test)
-    resultados["SVM"] = {
-        "acuracia": acc,
-        "matriz_confusao": cm,
-        "relatorio": report
-    }
-
-    return resultados
-
-
-# ==================================================================
-# PARA RODAR LOCALMENTE: uvicorn app:app --reload
-# ==================================================================
